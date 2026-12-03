@@ -56,7 +56,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release delete v1.2.0 -y --cleanup-tag -R ${{ github.repository }} 2>/dev/null || true
-          gh release create v1.2.0 dist/netscan-linux dist/netscan-windows.exe -R ${{ github.repository }} \
-            --title "NetScan v1.2.0" \
+          gh release delete v1.3.0 -y --cleanup-tag -R ${{ github.repository }} 2>/dev/null || true
+          gh release create v1.3.0 dist/netscan-linux dist/netscan-windows.exe -R ${{ github.repository }} \
+            --title "NetScan v1.3.0" \
             --notes "Network scanner app (authorized use only). Download netscan-windows.exe for Windows (double-click) or netscan-linux for Kali/Linux (chmod +x, then run). A page opens in your browser with the scan button. See README for details."

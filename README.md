@@ -36,9 +36,17 @@ Linux, macOS and Windows.
 - نوع كل جهاز: الماك أدرس والشركة المصنّعة (Apple، Samsung، TP-Link...)
 - تخمين نظام التشغيل (Linux / Windows / راوتر) من الـ TTL
 - كل منفذ TCP مفتوح + الخدمة وإصدارها (banner grabbing)
+- **تحقق فعلي بالبروتوكول** (مش مجرد "المنفذ مفتوح"): Redis بدون باسورد،
+  Memcached مكشوف، Elasticsearch/CouchDB/Docker API بدون تسجيل دخول،
+  ZooKeeper، دخول MQTT مجهول، دخول FTP مجهول، إصدار MySQL من الـ handshake،
+  وكشف SMBv1 اللي كان ورا WannaCry - كل واحدة بتتأكد فعلًا وبتاخد علامة "✔ متأكدين منها"
+- **تعرف على المنتج والإصدار + تنبيهات CVE**: OpenSSH قديم، Apache 2.4.49/50،
+  Exim، Webmin 1.890، vsftpd 2.3.4 وغيرهم مع رقم الـ CVE وطريقة الإصلاح
 - خدمات UDP المهمة: DNS، NTP، SNMP، UPnP، NetBIOS، mDNS، SIP
 - شهادات TLS: منتهية أو غير موثوقة أو ضعيفة
-- كل خطورة بدرجتها (عالي/متوسط/منخفض) مع شرح سطر واحد: ليه مهمة وإزاي تصلحها
+- تخمين نظام التشغيل (Linux / Windows / راوتر / آيفون) من الـ TTL + توليفة المنافذ
+- درجة خطورة لكل جهاز (0-100) وقائمة "أهم الإجراءات المطلوبة" مرتبة بالأولوية
+- كل خطورة بدرجتها (حرجة/عالي/متوسط/منخفض) مع شرح: ليه مهمة وإزاي تصلحها
 
 ---
 
@@ -48,7 +56,10 @@ Linux, macOS and Windows.
 |---|---|
 | Live host discovery | TCP probes to 14 common ports; a refused connection still proves the host is alive, so firewalled hosts are caught |
 | TCP port scan | Comprehensive mode: all 65535 ports per host. Fast mode: the ~120 most security-relevant ports |
-| Service / version detection | Port-to-service mapping plus banner grabbing (HTTP status + Server header, SSH/FTP/SMTP banners, passive + active probing) |
+| Service / version detection | Port-to-service mapping, banner grabbing, plus product+version identification (OpenSSH, Apache, nginx, Exim, Webmin, MySQL...) |
+| Active misconfiguration verification | Protocol-correct probes that PROVE exposure, not guess it: unauthenticated Redis (PING), Memcached (version), Elasticsearch/CouchDB/Docker API (HTTP), ZooKeeper (envi), anonymous MQTT (CONNACK), anonymous FTP (230), MySQL handshake version, SMBv1 negotiate (EternalBlue check) - each marked "verified" |
+| CVE hints | Identified product versions are matched against a curated CVE list (vsftpd 2.3.4 backdoor, Apache 2.4.49/50 RCE, Exim CVE-2019-10149, Webmin 1.890 backdoor, OpenSSH user-enum, Heartbleed...) with fix advice |
+| Host risk score | 0-100 weighted score per host (clean/low/moderate/high/critical) plus a scan-wide prioritized "top actions" remediation plan |
 | UDP services | Protocol-correct probes for DNS, NTP, SNMP, NetBIOS-NS, SSDP/UPnP, mDNS, SIP - a protocol answer is the only reliable UDP "open" signal |
 | TLS certificates | Expiry, self-signed / untrusted, weak ciphers, on all encrypted ports |
 | Device identification | MAC address from the ARP cache + vendor lookup (OUI), OS hint from TTL |

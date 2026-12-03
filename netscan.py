@@ -35,7 +35,7 @@ import threading
 import time
 import webbrowser
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 LEGAL_BANNER = r"""
 ===============================================================
@@ -98,7 +98,6 @@ RISK_NOTES = {
     161: ("medium", "SNMP often leaks full system inventory; use v3 with strong auth or disable."),
     445: ("high", "SMB exposed: the classic ransomware/worm entry point (WannaCry, EternalBlue). Patch and restrict."),
     514: ("medium", "RSH/Syslog service is unauthenticated legacy; disable."),
-    1080: ("medium", "Open SOCKS proxy can be abused to relay traffic."),
     1723: ("medium", "PPTP VPN uses broken encryption (MS-CHAPv2). Replace with OpenVPN/WireGuard."),
     2375: ("high", "Unencrypted Docker API = instant root on the host. Never expose it."),
     3128: ("medium", "Open proxy can be abused to relay traffic."),
@@ -121,6 +120,38 @@ RISK_NOTES = {
     8086: ("medium", "InfluxDB exposed; verify auth is enabled."),
     9042: ("medium", "Cassandra exposed; verify authentication."),
     9092: ("medium", "Kafka broker exposed; verify authentication."),
+    110: ("medium", "POP3 sends credentials in clear text. Use POP3S or disable."),
+    143: ("medium", "IMAP sends credentials in clear text. Use IMAPS or disable."),
+    873: ("medium", "rsync daemon exposed; modules are often world-readable/writable. Check auth and ACLs."),
+    1433: ("high", "MSSQL reachable from the network; databases should not be exposed. Also a constant brute-force target for 'sa'."),
+    1434: ("low", "MSSQL Browser leaks instance names and ports to anyone who asks."),
+    1521: ("high", "Oracle DB reachable from the network; databases should not be exposed."),
+    1883: ("high", "MQTT broker exposed; anonymous brokers leak device telemetry and accept injected commands."),
+    2049: ("high", "NFS export reachable; misconfigured exports give full read/write to your files. Restrict exports."),
+    2181: ("high", "ZooKeeper exposed; unauthenticated access leaks cluster config and allows tampering."),
+    3690: ("medium", "SVN exposed; source code servers should require auth and prefer SSH/HTTPS."),
+    5060: ("medium", "SIP exposed: VoIP servers get scanned for toll fraud within hours. Restrict and use TLS."),
+    5601: ("medium", "Kibana exposed; without auth it is a full window into your Elasticsearch data."),
+    5984: ("high", "CouchDB exposed; default installs ('admin party') allow full control. Set admin credentials."),
+    8009: ("medium", "AJP13 exposed: Ghostcat (CVE-2020-1938) file read/inclusion on many Tomcat versions. Restrict."),
+    8888: ("medium", "Jupyter notebook server exposed; without a token it is remote code execution."),
+    9418: ("medium", "git daemon exposed; anonymous git:// can expose private repositories."),
+    2082: ("medium", "cPanel login page exposed to the network."),
+    2086: ("medium", "WHM (cPanel admin) exposed; restrict to admin IPs."),
+    2483: ("medium", "Oracle DB listener exposed."),
+    2222: ("low", "SSH on a non-standard port; still verify strong auth and updated OpenSSH."),
+    3000: ("low", "Dev server / Grafana. Confirm it is meant to be reachable and requires login."),
+    5000: ("low", "Dev server (Flask/UPnP). Confirm it is meant to be reachable."),
+    9090: ("medium", "Prometheus/Cockpit exposed; leaks full infrastructure metrics."),
+    8161: ("medium", "ActiveMQ console exposed; default creds give RCE. Change them and restrict."),
+    61616: ("medium", "ActiveMQ broker port exposed; CVE-2015-5254 class issues on old versions."),
+    9999: ("medium", "Often a management console (JBoss/others). Verify auth."),
+    4505: ("medium", "SaltStack master exposed; CVE-2020-11651 gave unauthenticated RCE. Patch and restrict."),
+    4506: ("medium", "SaltStack master exposed; CVE-2020-11651 gave unauthenticated RCE. Patch and restrict."),
+    5672: ("medium", "RabbitMQ AMQP exposed; verify guest account is disabled for remote access."),
+    2376: ("low", "Docker TLS port; verify client certificates are actually required."),
+    6667: ("low", "IRC server; unexpected on a home/business network."),
+    1080: ("high", "Open SOCKS proxy can be abused to relay attacks and spam."),
 }
 
 HTTP_PORTS = {80, 8080, 8081, 8082, 8083, 8000, 8008, 8888, 3000, 5000, 5001, 10000, 50070, 5601, 8161, 9090}
@@ -151,6 +182,462 @@ UDP_RISK_NOTES = {
     53: ("low", "DNS server answered; fine on a router, unexpected elsewhere."),
     137: ("low", "NetBIOS name service answered (normal on Windows machines)."),
 }
+
+# ---------------------------------------------------------------------------
+# Deep analysis: active service verification, version parsing, CVE hints
+# ---------------------------------------------------------------------------
+
+SEV_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+SEV_WEIGHTS = {"info": 0, "low": 2, "medium": 6, "high": 15, "critical": 40}
+
+
+def version_tuple(v):
+    nums = re.findall(r"\d+", v or "")
+    return tuple(int(n) for n in nums[:4]) if nums else ()
+
+
+def version_lt(v, ref):
+    """Dotted-number compare: version_lt('2.4.49','2.4.51') -> True."""
+    a, b = version_tuple(v), version_tuple(ref)
+    if not a:
+        return False
+    n = max(len(a), len(b))
+    a += (0,) * (n - len(a))
+    b += (0,) * (n - len(b))
+    return a < b
+
+
+# banner text -> (product, version). First match wins.
+SERVICE_SIGNATURES = [
+    (r"SSH-[\d.]+-OpenSSH[_ ]([0-9][0-9p.]*)", "OpenSSH"),
+    (r"SSH-[\d.]+-dropbear[_ ]([0-9.]+)", "Dropbear SSH"),
+    (r"vsftpd ([\d.]+)", "vsftpd"),
+    (r"ProFTPD ?([\d.]+)?", "ProFTPD"),
+    (r"Exim ([\d.]+)", "Exim"),
+    (r"Postfix", "Postfix"),
+    (r"Apache/([\d.]+)", "Apache httpd"),
+    (r"nginx/([\d.]+)", "nginx"),
+    (r"Microsoft-IIS/([\d.]+)", "Microsoft IIS"),
+    (r"MiniServ/([\d.]+)", "Webmin"),
+    (r"lighttpd/([\d.]+)", "lighttpd"),
+    (r"openresty/([\d.]+)", "OpenResty"),
+    (r"PHP/([\d.]+)", "PHP"),
+    (r"OpenSSL/([\d.a-z]+)", "OpenSSL"),
+    (r"Samba", "Samba"),
+    (r"SimpleHTTP/([\d.]+)", "Python SimpleHTTP"),
+    (r"Werkzeug/([\d.]+)", "Werkzeug"),
+    (r"Redis", "Redis"),
+    (r"Elasticsearch", "Elasticsearch"),
+]
+
+
+def identify_service(*texts):
+    blob = " | ".join(t for t in texts if t)
+    for pattern, product in SERVICE_SIGNATURES:
+        m = re.search(pattern, blob, re.IGNORECASE)
+        if m:
+            version = (m.group(1) or "") if m.groups() else ""
+            return product, version.rstrip(".")
+    return "", ""
+
+
+# product -> [(affected(version)->bool, CVE id, severity, advice)]
+CVE_HINTS = {
+    "vsftpd": [
+        (lambda v: v == "2.3.4", "CVE-2011-2523", "critical",
+         "vsftpd 2.3.4 is the famous backdoored build (opens a root shell on :6200). Treat the machine as compromised; reinstall vsftpd from official sources."),
+    ],
+    "ProFTPD": [
+        (lambda v: v and version_lt(v, "1.3.6"), "CVE-2015-3306", "high",
+         "ProFTPD < 1.3.6 (mod_copy): unauthenticated SITE CPFR/CPTO file copy leading to RCE. Upgrade ProFTPD."),
+    ],
+    "OpenSSH": [
+        (lambda v: version_lt(v, "7.4"), "CVE-2018-15473", "medium",
+         "OpenSSH < 7.4: remote username enumeration (CVE-2018-15473) plus several fixed issues. Update the openssh-server package."),
+    ],
+    "Dropbear SSH": [
+        (lambda v: version_lt(v, "2016.74"), "CVE-2016-3116", "high",
+         "Old Dropbear: CVE-2016-3116 information leak and other fixed issues. Upgrade Dropbear."),
+    ],
+    "Apache httpd": [
+        (lambda v: v in ("2.4.49", "2.4.50"), "CVE-2021-41773/42013", "critical",
+         "Apache 2.4.49/2.4.50: path traversal and RCE, exploited in the wild. Upgrade Apache immediately."),
+        (lambda v: version_lt(v, "2.2.0"), "multiple", "high",
+         "Apache 1.x/2.0 is long out of support with public exploits. Migrate to a supported branch."),
+    ],
+    "nginx": [
+        (lambda v: version_lt(v, "1.20.1"), "CVE-2021-23017", "high",
+         "nginx < 1.20.1: DNS resolver off-by-one (CVE-2021-23017) when a resolver is configured. Upgrade nginx."),
+    ],
+    "Webmin": [
+        (lambda v: v == "1.890", "CVE-2019-15107", "critical",
+         "Webmin 1.890 was distributed with an RCE backdoor. Reinstall Webmin clean and rotate every credential on the machine."),
+        (lambda v: version_lt(v, "1.930"), "CVE-2019-12840", "high",
+         "Webmin < 1.930: RCE via the Package Updates module (CVE-2019-12840). Upgrade Webmin."),
+    ],
+    "Exim": [
+        (lambda v: version_lt(v, "4.92"), "CVE-2019-10149", "critical",
+         "Exim < 4.92: remote command execution as root ('Return of the WIZard'). Upgrade Exim immediately."),
+    ],
+    "PHP": [
+        (lambda v: version_lt(v, "8.0"), "PHP EOL", "medium",
+         "PHP < 8.0 is end-of-life and receives no security fixes. Plan an upgrade to a supported branch."),
+    ],
+    "Microsoft IIS": [
+        (lambda v: version_lt(v, "7.0"), "CVE-2017-7269", "high",
+         "IIS 6.x is out of support with public RCE exploits (WebDAV CVE-2017-7269). Migrate to a supported Windows/IIS."),
+    ],
+    "Elasticsearch": [
+        (lambda v: version_lt(v, "2.0.0"), "CVE-2015-1427", "critical",
+         "Elasticsearch < 2.0: Groovy scripting RCE (CVE-2015-1427). Upgrade and enable security features."),
+    ],
+    "Redis": [
+        (lambda v: version_lt(v, "5.0.0"), "Redis EOL", "high",
+         "Redis < 5 is end-of-life; exposed instances are hijacked for RCE via module load / SSH key write. Upgrade and require auth."),
+    ],
+    "OpenSSL": [
+        (lambda v: v.startswith("1.0.1") and v <= "1.0.1f", "CVE-2014-0160", "high",
+         "OpenSSL 1.0.1-1.0.1f: Heartbleed memory disclosure leaks private keys. Upgrade OpenSSL and reissue certificates."),
+    ],
+}
+
+
+def match_cves(product, version):
+    out = []
+    for affected, cve, sev, note in CVE_HINTS.get(product, []):
+        try:
+            if affected(version):
+                out.append({"id": cve, "severity": sev, "note": note})
+        except Exception:
+            continue
+    return out
+
+
+def _roundtrip(ip, port, payload, timeout, read=1024, first_read=False):
+    """Connect, optionally read a greeting, send payload, return reply bytes."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((ip, port))
+        pre = b""
+        if first_read:
+            pre = s.recv(read)
+        if payload is not None:
+            s.sendall(payload)
+            return pre + s.recv(read)
+        return pre
+    except (socket.timeout, OSError):
+        return b""
+    finally:
+        s.close()
+
+
+def _http_get_raw(ip, port, path, timeout):
+    req = (b"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: NetScan/%s\r\n"
+           b"Accept: */*\r\nConnection: close\r\n\r\n"
+           % (path.encode(), ip.encode(), VERSION.encode()))
+    return _roundtrip(ip, port, req, timeout, 8192)
+
+
+def _split_http(data):
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    status = lines[0].decode("latin-1", "replace") if lines else ""
+    headers = {}
+    for line in lines[1:]:
+        if b":" in line:
+            k, v = line.split(b":", 1)
+            headers[k.decode("latin-1").strip().lower()] = v.decode("latin-1").strip()
+    return status, headers, body
+
+
+def _probe_redis(ip, port, timeout):
+    data = _roundtrip(ip, port, b"PING\r\n", timeout)
+    if data.startswith(b"+PONG"):
+        info = _roundtrip(ip, port, b"INFO server\r\n", timeout, 8192)
+        m = re.search(rb"redis_version:([^\r\n]+)", info)
+        ver = m.group(1).decode() if m else ""
+        return {"verified": True, "severity": "critical",
+                "product": "Redis", "version": ver,
+                "banner": "Redis %s answered PING with NO password" % ver,
+                "note": "VERIFIED: unauthenticated Redis. Anyone can read/write all data, drop SSH keys on disk or load a module for RCE. Bind to localhost and set requirepass NOW."}
+    if b"NOAUTH" in data or b"WRONGPASS" in data:
+        return {"verified": True, "severity": "low",
+                "note": "Redis requires authentication (good). Still keep it off untrusted networks."}
+    return None
+
+
+def _probe_memcached(ip, port, timeout):
+    data = _roundtrip(ip, port, b"version\r\n", timeout)
+    m = re.match(rb"VERSION ([\d.]+)", data)
+    if m:
+        ver = m.group(1).decode()
+        return {"verified": True, "severity": "high", "product": "Memcached", "version": ver,
+                "banner": "Memcached %s answered without authentication" % ver,
+                "note": "VERIFIED: unauthenticated Memcached - anyone can read/write cached data (sessions, tokens) and it is abused for DDoS amplification. Bind to localhost and disable UDP."}
+    return None
+
+
+def _probe_elasticsearch(ip, port, timeout):
+    data = _http_get_raw(ip, port, "/", timeout)
+    _, _, body = _split_http(data)
+    if b"for Search" not in body:
+        return None
+    ver, cluster = "", ""
+    try:
+        j = json.loads(body.decode("utf-8", "replace"))
+        ver = j.get("version", {}).get("number", "")
+        cluster = j.get("cluster_name", "")
+    except ValueError:
+        pass
+    return {"verified": True, "severity": "critical", "product": "Elasticsearch", "version": ver,
+            "banner": "Elasticsearch %s cluster '%s' answered with no login" % (ver, cluster),
+            "note": "VERIFIED: unauthenticated Elasticsearch - every index is readable/writable/deletable by anyone. Enable security and bind to localhost."}
+
+
+def _probe_couchdb(ip, port, timeout):
+    data = _http_get_raw(ip, port, "/", timeout)
+    _, _, body = _split_http(data)
+    if b"couchdb" not in body.lower():
+        return None
+    ver = ""
+    try:
+        ver = json.loads(body.decode("utf-8", "replace")).get("version", "")
+    except ValueError:
+        pass
+    return {"verified": True, "severity": "high", "product": "CouchDB", "version": ver,
+            "banner": "CouchDB %s answered with no login" % ver,
+            "note": "VERIFIED: CouchDB answers anonymously. Check /_all_dbs and set admin credentials (default 'admin party' = full control)."}
+
+
+def _probe_docker(ip, port, timeout):
+    data = _http_get_raw(ip, port, "/version", timeout)
+    _, _, body = _split_http(data)
+    try:
+        j = json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    if "ApiVersion" in j or ("Version" in j and "Os" in j):
+        return {"verified": True, "severity": "critical", "product": "Docker", "version": str(j.get("Version", "")),
+                "banner": "Docker API %s answered /version without TLS or auth" % j.get("Version", ""),
+                "note": "VERIFIED: open Docker API = unauthenticated ROOT on this host (a privileged container owns the machine). Close 2375 or require TLS client certificates NOW."}
+    return None
+
+
+def _probe_zookeeper(ip, port, timeout):
+    data = _roundtrip(ip, port, b"envi", timeout, 2048)
+    if b"zookeeper.version" in data or b"hostName" in data:
+        return {"verified": True, "severity": "high", "product": "ZooKeeper", "version": "",
+                "banner": "ZooKeeper answered the 'envi' admin command",
+                "note": "VERIFIED: unauthenticated ZooKeeper - four-letter commands leak the whole cluster config and state can be altered. Restrict to localhost and enable auth."}
+    return None
+
+
+def _probe_mqtt(ip, port, timeout):
+    # MQTT 3.1.1 CONNECT, clean session, empty client id
+    conn = b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x3c\x00\x00"
+    data = _roundtrip(ip, port, conn, timeout, 64)
+    if len(data) >= 4 and data[0] == 0x20:
+        if data[3] == 0:
+            return {"verified": True, "severity": "high", "product": "MQTT broker", "version": "",
+                    "banner": "MQTT broker accepted an ANONYMOUS connection",
+                    "note": "VERIFIED: anonymous MQTT login - anyone can subscribe to device telemetry and publish commands. Require username/password and TLS."}
+        return {"verified": True, "severity": "low",
+                "note": "MQTT broker rejected anonymous login (requires auth - good)."}
+    return None
+
+
+def _probe_ftp(ip, port, timeout):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((ip, port))
+        banner = s.recv(256).decode("latin-1", "replace").strip()
+        s.sendall(b"USER anonymous\r\n")
+        r1 = s.recv(256).decode("latin-1", "replace")
+        s.sendall(b"PASS netscan@\r\n")
+        r2 = s.recv(512).decode("latin-1", "replace")
+        try:
+            s.sendall(b"QUIT\r\n")
+        except OSError:
+            pass
+        if r2.startswith("230"):
+            return {"verified": True, "severity": "high", "banner": banner,
+                    "note": "VERIFIED: anonymous FTP login succeeded (230). Anyone can read the shared files. Disable anonymous access."}
+        if r1.startswith("331"):
+            return {"verified": True, "severity": "low", "banner": banner,
+                    "note": "FTP rejects anonymous login (good), but FTP still sends real credentials in clear text. Prefer SFTP."}
+        return None
+    except (socket.timeout, OSError):
+        return None
+    finally:
+        s.close()
+
+
+def _probe_mysql(ip, port, timeout):
+    data = _roundtrip(ip, port, None, timeout, 256, first_read=True)
+    if len(data) > 9 and data[4] == 0xFF:
+        code = int.from_bytes(data[5:7], "little")
+        msg = data[9:].split(b"\x00")[0].decode("latin-1", "replace")
+        return {"verified": True, "severity": "medium",
+                "banner": "MySQL error %d: %s" % (code, msg),
+                "note": "MySQL answered (this host may be blocked). A database should never be reachable from untrusted networks."}
+    if len(data) > 5 and data[4] in (0x0A, 0x09):
+        m = re.match(rb".{5}([0-9][0-9A-Za-z.\-_]*)\x00", data, re.DOTALL)
+        ver = m.group(1).decode("latin-1", "replace") if m else ""
+        return {"verified": True, "severity": "high", "product": "MySQL/MariaDB", "version": ver,
+                "banner": "MySQL handshake, server version " + (ver or "?"),
+                "note": "VERIFIED: MySQL speaks to the network. Constant brute-force and exploit target - bind to localhost or a private VLAN."}
+    return None
+
+
+def _smb1_negotiate_packet():
+    dialects = (b"\x02PC NETWORK PROGRAM 1.0\x00"
+                b"\x02NT LANMAN 1.0\x00"
+                b"\x02NT LM 0.12\x00")
+    body = b"\x00" + len(dialects).to_bytes(2, "little") + dialects
+    smb = (b"\xffSMB\x72"           # protocol + Negotiate command
+           b"\x00\x00\x00\x00"      # status
+           b"\x08"                  # flags
+           b"\x01\x40"              # flags2: long names + NT status codes
+           b"\x00\x00"              # PID high
+           + b"\x00" * 8 +          # signature
+           b"\x00\x00"              # reserved
+           b"\xff\xff"              # TID (none)
+           b"\x00\x00"              # PID
+           b"\x00\x00"              # UID
+           b"\x00\x00")             # MID
+    pkt = smb + body
+    return len(pkt).to_bytes(4, "big") + pkt
+
+
+def _probe_smb1(ip, port, timeout):
+    data = _roundtrip(ip, port, _smb1_negotiate_packet(), timeout, 512)
+    if len(data) > 39 and data[4:8] == b"\xffSMB" and data[8] == 0x72:
+        dialect = int.from_bytes(data[37:39], "little")
+        if dialect != 0xFFFF:
+            return {"verified": True, "severity": "critical", "product": "SMB", "version": "v1",
+                    "banner": "Server accepted an SMBv1 negotiate (dialect %d)" % dialect,
+                    "note": "VERIFIED: SMBv1 is ENABLED - the protocol behind WannaCry/NotPetya (EternalBlue, MS17-010). Disable it: Set-SmbServerConfiguration -EnableSMB1Protocol $false (or 'server min protocol = SMB2' in smb.conf)."}
+        return {"verified": True, "severity": "info",
+                "note": "SMBv1 refused - only SMB2/3 enabled (good)."}
+    return None
+
+
+def _probe_influxdb(ip, port, timeout):
+    data = _http_get_raw(ip, port, "/ping", timeout)
+    status, headers, _ = _split_http(data)
+    ver = headers.get("x-influxdb-version", "")
+    if " 204" in status or ver:
+        return {"verified": True, "severity": "medium", "product": "InfluxDB", "version": ver,
+                "banner": "InfluxDB %s answered /ping" % ver,
+                "note": "InfluxDB is reachable - verify authentication is enabled, otherwise anyone gets full query access."}
+    return None
+
+
+def _probe_http(ip, port, timeout):
+    """Richer HTTP identification: server, framework, title, auth, disclosure."""
+    data = _http_get_raw(ip, port, "/", timeout)
+    status, headers, body = _split_http(data)
+    if not status.startswith("HTTP/"):
+        return None
+    bits = [status.strip()]
+    server = headers.get("server", "")
+    powered = headers.get("x-powered-by", "")
+    if server:
+        bits.append("[" + server + "]")
+    if powered:
+        bits.append("X-Powered-By: " + powered)
+    m = re.search(rb"<title[^>]*>([^<]{1,80})</title>", body, re.IGNORECASE)
+    if m:
+        title = m.group(1).decode("utf-8", "replace").strip()
+        if title:
+            bits.append("title: " + title)
+    notes = []
+    sev = "info"
+    if powered:
+        notes.append("X-Powered-By discloses the backend (" + powered + ") - remove this header.")
+        sev = "low"
+    if headers.get("www-authenticate"):
+        notes.append("Requires HTTP authentication (good).")
+    for hdr, hname in (("x-jenkins", "Jenkins"), ("x-drupal-cache", "Drupal"),
+                       ("x-generator", "generator"), ("x-aspnet-version", "ASP.NET")):
+        if hdr in headers:
+            bits.append(hname + " (" + headers[hdr] + ")")
+    return {"verified": True, "severity": sev,
+            "banner": " ".join(bits)[:200],
+            "note": " ".join(notes)}
+
+
+def deep_probe(ip, port, timeout):
+    """Actively verify what an open service really is and whether it is
+    misconfigured. Returns a dict with verified/severity/note/banner/product/
+    version, or None when the port has no dedicated probe."""
+    try:
+        if port == 6379:
+            return _probe_redis(ip, port, timeout)
+        if port == 11211:
+            return _probe_memcached(ip, port, timeout)
+        if port == 9200:
+            return _probe_elasticsearch(ip, port, timeout)
+        if port == 5984:
+            return _probe_couchdb(ip, port, timeout)
+        if port == 2375:
+            return _probe_docker(ip, port, timeout)
+        if port == 2181:
+            return _probe_zookeeper(ip, port, timeout)
+        if port == 1883:
+            return _probe_mqtt(ip, port, timeout)
+        if port == 21:
+            return _probe_ftp(ip, port, timeout)
+        if port == 3306:
+            return _probe_mysql(ip, port, timeout)
+        if port == 445:
+            return _probe_smb1(ip, port, timeout)
+        if port == 8086:
+            return _probe_influxdb(ip, port, timeout)
+        if port in HTTP_PORTS:
+            return _probe_http(ip, port, timeout)
+    except (socket.timeout, OSError, ValueError):
+        pass
+    return None
+
+
+def host_risk(findings):
+    score = min(100, sum(SEV_WEIGHTS[f["severity"]] for f in findings))
+    if score >= 60:
+        label = "critical"
+    elif score >= 35:
+        label = "high"
+    elif score >= 15:
+        label = "moderate"
+    elif score > 0:
+        label = "low"
+    else:
+        label = "clean"
+    return score, label
+
+
+def build_remediation(hosts):
+    """Prioritized fix list across the whole scan, worst first."""
+    items = []
+    for h in hosts:
+        for f in h["open_ports"]:
+            for c in f.get("cves", []):
+                items.append({"severity": c["severity"], "host": h["ip"],
+                              "port": f["port"], "action": c["id"] + ": " + c["note"]})
+            if f["severity"] in ("critical", "high", "medium") and f["note"]:
+                items.append({"severity": f["severity"], "host": h["ip"],
+                              "port": f["port"], "action": f["note"]})
+    seen = set()
+    uniq = []
+    for it in sorted(items, key=lambda i: (-SEV_RANK[i["severity"]], i["host"], i["port"])):
+        key = (it["host"], it["port"], it["action"][:60])
+        if key not in seen:
+            seen.add(key)
+            uniq.append(it)
+    return uniq[:15]
+
 
 # Common network-gear and device vendors by MAC (OUI) prefix. Not exhaustive;
 # enough to recognize what is on a typical home network.
@@ -436,14 +923,40 @@ def tls_info(ip, port, timeout):
         return None
 
 
-def guess_os(ttl):
-    if ttl is None:
+def guess_os(ttl, open_ports=()):
+    """OS guess from TTL plus the combination of open ports, with confidence."""
+    p = set(open_ports)
+    votes = {}
+
+    def vote(name, w):
+        votes[name] = votes.get(name, 0) + w
+
+    if p & {135, 139, 445}:
+        vote("Windows", 3)
+    if p & {3389, 5985, 5986}:
+        vote("Windows", 2)
+    if 62078 in p:
+        vote("iOS (iPhone/iPad)", 3)
+    if 22 in p:
+        vote("Linux/Unix", 2)
+    if p & {111, 2049}:
+        vote("Linux/Unix", 1)
+    if p & {9100, 515, 631}:
+        vote("Printer/embedded", 2)
+    if ttl is not None:
+        if ttl <= 64:
+            vote("Linux/Unix", 1)
+        elif ttl <= 128:
+            vote("Windows", 1)
+        else:
+            vote("Network device", 1)
+    if not votes:
         return ""
-    if ttl <= 64:
-        return "Linux/Unix (TTL %d)" % ttl
-    if ttl <= 128:
-        return "Windows (TTL %d)" % ttl
-    return "Router/network device (TTL %d)" % ttl
+    winner, weight = max(votes.items(), key=lambda kv: kv[1])
+    conf = "likely" if weight >= 3 else "possibly"
+    if ttl is not None:
+        return "%s %s (TTL %d)" % (conf, winner, ttl)
+    return "%s %s" % (conf, winner)
 
 
 def analyze_host(ip, ports, timeout, threads, no_banner, udp=True, progress_cb=None):
@@ -474,7 +987,11 @@ def analyze_host(ip, ports, timeout, threads, no_banner, udp=True, progress_cb=N
             "banner": "",
             "severity": "info",
             "note": "",
+            "product": "",
+            "cves": [],
+            "verified": False,
         }
+        probe = None
         if not no_banner:
             if port in TLS_PORTS:
                 tls = tls_info(ip, port, timeout + 1)
@@ -482,14 +999,37 @@ def analyze_host(ip, ports, timeout, threads, no_banner, udp=True, progress_cb=N
                     entry["banner"] = tls[0]
                     if tls[1] != "info":
                         entry["severity"] = tls[1]
+            probe = deep_probe(ip, port, timeout + 1)
+            if probe:
+                entry["verified"] = True
+                if probe.get("banner"):
+                    entry["banner"] = probe["banner"]
+                if probe.get("note"):
+                    entry["note"] = probe["note"]
+                if SEV_RANK[probe["severity"]] > SEV_RANK[entry["severity"]]:
+                    entry["severity"] = probe["severity"]
+                if probe.get("product"):
+                    entry["product"] = probe["product"] + (
+                        "/" + probe["version"] if probe.get("version") else "")
             if not entry["banner"]:
                 entry["banner"] = grab_banner(ip, port, timeout + 1)
         risk = RISK_NOTES.get(port)
         if risk:
-            sev_rank = {"info": 0, "low": 1, "medium": 2, "high": 3}
-            if sev_rank[risk[0]] > sev_rank[entry["severity"]]:
+            if SEV_RANK[risk[0]] > SEV_RANK[entry["severity"]]:
                 entry["severity"] = risk[0]
-            entry["note"] = risk[1]
+            if not (probe and probe.get("note")):
+                entry["note"] = (entry["note"] + " " + risk[1]).strip()
+        # version identification + CVE hints from everything we learned
+        if not entry["product"]:
+            product, version = identify_service(entry["banner"], entry["service"])
+            if product:
+                entry["product"] = product + ("/" + version if version else "")
+        if entry["product"]:
+            prod, _, ver = entry["product"].partition("/")
+            entry["cves"] = match_cves(prod, ver)
+            for c in entry["cves"]:
+                if SEV_RANK[c["severity"]] > SEV_RANK[entry["severity"]]:
+                    entry["severity"] = c["severity"]
         findings.append(entry)
 
     # UDP: probe the classic UDP services with protocol-correct payloads
@@ -504,6 +1044,9 @@ def analyze_host(ip, ports, timeout, threads, no_banner, udp=True, progress_cb=N
                     "banner": "responded to " + name + " probe",
                     "severity": sev,
                     "note": note,
+                    "product": "",
+                    "cves": [],
+                    "verified": True,
                 })
 
     last_octet = ip.rsplit(".", 1)[-1]
@@ -515,15 +1058,18 @@ def analyze_host(ip, ports, timeout, threads, no_banner, udp=True, progress_cb=N
                 f["severity"] = "low"
                 f["note"] = "Router admin page: make sure the default password was changed."
     findings.sort(key=lambda f: (f["proto"], f["port"]))
+    risk_score, risk_label = host_risk(findings)
 
     return {
         "ip": ip,
         "hostname": reverse_dns(ip),
-        "os_guess": guess_os(host_ttl),
+        "os_guess": guess_os(host_ttl, [f["port"] for f in findings if f["proto"] == "tcp"]),
         "mac": "",
         "vendor": "",
         "open_ports": findings,
         "is_gateway_guess": is_gateway,
+        "risk_score": risk_score,
+        "risk_label": risk_label,
     }
 
 
@@ -581,11 +1127,12 @@ def run_scan(target, ports_spec, timeout=1.0, threads=200, no_banner=False,
         "duration": round(time.time() - started, 1),
         "ports": ports,
         "hosts": host_results,
+        "remediation": build_remediation(host_results),
     }
 
 
 def severity_counts(hosts):
-    counts = {"high": 0, "medium": 0, "low": 0, "info": 0}
+    counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
     for h in hosts:
         for f in h["open_ports"]:
             counts[f["severity"]] = counts.get(f["severity"], 0) + 1
@@ -597,20 +1144,22 @@ def render_csv(report):
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["ip", "hostname", "mac", "vendor", "proto", "port", "service",
-                "severity", "banner", "note"])
+                "product", "severity", "cves", "verified", "banner", "note"])
     for h in report["hosts"]:
         if not h["open_ports"]:
             w.writerow([h["ip"], h["hostname"], h.get("mac", ""), h.get("vendor", ""),
-                        "", "", "", "", "", "no open ports in range"])
+                        "", "", "", "", "", "", "", "", "no open ports in range"])
         for f in h["open_ports"]:
             w.writerow([h["ip"], h["hostname"], h.get("mac", ""), h.get("vendor", ""),
-                        f["proto"], f["port"], f["service"], f["severity"],
+                        f["proto"], f["port"], f["service"], f.get("product", ""),
+                        f["severity"], "; ".join(c["id"] for c in f.get("cves", [])),
+                        "yes" if f.get("verified") else "",
                         f["banner"], f["note"]])
     return buf.getvalue()
 
 
 def render_html_report(report):
-    sev_colors = {"high": "#d93025", "medium": "#e37400", "low": "#1a73e8", "info": "#5f6368"}
+    sev_colors = {"critical": "#7f1d1d", "high": "#d93025", "medium": "#e37400", "low": "#1a73e8", "info": "#5f6368"}
     counts = severity_counts(report["hosts"])
     rows = []
     for h in report["hosts"]:
@@ -618,6 +1167,11 @@ def render_html_report(report):
         if h["hostname"]:
             label += ' <span style="color:#5f6368">(%s)</span>' % html.escape(h["hostname"])
         chips = ""
+        risk_label = h.get("risk_label", "")
+        if risk_label and risk_label != "clean":
+            rcolor = {"critical": "#7f1d1d", "high": "#d93025", "moderate": "#e37400", "low": "#1a73e8"}.get(risk_label, "#5f6368")
+            chips += ('<span class="chip" style="background:#fce8e6;color:%s">risk %d/100 (%s)</span>'
+                      % (rcolor, h.get("risk_score", 0), risk_label))
         if h["os_guess"]:
             chips += '<span class="chip os">%s</span>' % html.escape(h["os_guess"])
         if h.get("vendor") or h.get("mac"):
@@ -629,19 +1183,36 @@ def render_html_report(report):
             chips += '<span class="chip gw">router/gateway?</span>'
         body = ""
         if h["open_ports"]:
-            body = ('<table><tr><th>Proto</th><th>Port</th><th>Service</th><th>Details / banner</th>'
+            body = ('<table><tr><th>Proto</th><th>Port</th><th>Service</th><th>Product</th><th>Details / banner</th>'
                     "<th>Severity</th><th>Security note</th></tr>")
             for f in h["open_ports"]:
                 color = sev_colors[f["severity"]]
-                body += ("<tr><td>%s</td><td><b>%d</b></td><td>%s</td><td>%s</td>"
-                         '<td><span style="color:%s;font-weight:600">%s</span></td><td>%s</td></tr>'
+                details = html.escape(f["banner"]) or '<span style="color:#9aa0a6">-</span>'
+                for c in f.get("cves", []):
+                    details += ('<br><span class="cve" title="%s">&#9888; %s</span> <span style="color:#5f6368;font-size:12px">%s</span>'
+                                % (html.escape(c["note"]), html.escape(c["id"]), html.escape(c["note"])))
+                sev_html = '<span style="color:%s;font-weight:600">%s</span>' % (color, f["severity"].upper())
+                if f.get("verified"):
+                    sev_html += '<br><span class="vrf">&#10003; verified</span>'
+                body += ("<tr><td>%s</td><td><b>%d</b></td><td>%s</td><td>%s</td><td>%s</td>"
+                         "<td>%s</td><td>%s</td></tr>"
                          % (f["proto"].upper(), f["port"], html.escape(f["service"]),
-                            html.escape(f["banner"]) or '<span style="color:#9aa0a6">-</span>',
-                            color, f["severity"].upper(), html.escape(f["note"])))
+                            html.escape(f.get("product", "")) or '<span style="color:#9aa0a6">-</span>',
+                            details, sev_html, html.escape(f["note"])))
             body += "</table>"
         else:
             body = '<p style="color:#5f6368">No open ports found in the scanned range.</p>'
         rows.append('<div class="host"><h2>%s %s</h2>%s</div>' % (label, chips, body))
+
+    remediation = report.get("remediation", [])
+    rem_html = ""
+    if remediation:
+        lis = "".join(
+            '<li><span style="color:%s;font-weight:700">[%s]</span> <b>%s:%s</b> - %s</li>'
+            % (sev_colors[it["severity"]], it["severity"].upper(),
+               html.escape(it["host"]), it["port"], html.escape(it["action"]))
+            for it in remediation)
+        rem_html = ('<div class="rem"><h2>&#9888; Top priority actions</h2><ol>%s</ol></div>' % lis)
 
     return """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -674,6 +1245,13 @@ def render_html_report(report):
   footer {{ padding:16px 20px; color:#9aa0a6; font-size:12px; text-align:center; }}
   .legal {{ background:#fef7e0; border:1px solid #f9e3a1; color:#795100; border-radius:12px;
            padding:12px 16px; margin:0 20px 20px; font-size:13px; }}
+  .rem {{ background:#fff; border:1px solid #f3c2c0; border-radius:12px; padding:16px 20px;
+         margin:0 20px 20px; }}
+  .rem h2 {{ margin:0 0 10px; font-size:16px; color:#7f1d1d; }}
+  .rem ol {{ margin:0; padding-left:22px; font-size:14px; line-height:1.9; }}
+  .cve {{ display:inline-block; background:#fce8e6; color:#a50e0e; font-size:11px; font-weight:700;
+         padding:1px 8px; border-radius:99px; margin-top:3px; }}
+  .vrf {{ display:inline-block; color:#137333; font-size:11px; font-weight:600; }}
 </style></head><body>
 <header>
   <h1>NetScan report</h1>
@@ -683,9 +1261,11 @@ def render_html_report(report):
 <div class="cards">
   <div class="card"><div class="num" style="color:#0b57d0">{hosts_up}</div><div class="lbl">Hosts up</div></div>
   <div class="card"><div class="num">{open_ports}</div><div class="lbl">Open ports</div></div>
+  <div class="card"><div class="num" style="color:#7f1d1d">{critical}</div><div class="lbl">Critical</div></div>
   <div class="card"><div class="num" style="color:#d93025">{high}</div><div class="lbl">High</div></div>
   <div class="card"><div class="num" style="color:#e37400">{medium}</div><div class="lbl">Medium</div></div>
 </div>
+{remediation_html}
 <div class="legal">Authorized-use report. Generated for networks the operator owns
 or has written permission to test.</div>
 <main>
@@ -699,7 +1279,8 @@ or has written permission to test.</div>
         duration=report["duration"],
         hosts_up=len(report["hosts"]),
         open_ports=sum(len(h["open_ports"]) for h in report["hosts"]),
-        high=counts["high"], medium=counts["medium"],
+        critical=counts["critical"], high=counts["high"], medium=counts["medium"],
+        remediation_html=rem_html,
         hosts_html="\n".join(rows) if rows else "<p>No live hosts found.</p>",
         version=VERSION,
     )
@@ -709,6 +1290,8 @@ def print_host_result(h):
     name = h["ip"] + ("  (%s)" % h["hostname"] if h["hostname"] else "")
     print(Colors.wrap(Colors.BOLD, "\n== " + name + " =="))
     extras = []
+    if h.get("risk_label") and h["risk_label"] != "clean":
+        extras.append("risk %d/100 (%s)" % (h.get("risk_score", 0), h["risk_label"]))
     if h["os_guess"]:
         extras.append(h["os_guess"])
     if h.get("vendor") or h.get("mac"):
@@ -725,7 +1308,8 @@ def print_host_result(h):
         return
     for f in h["open_ports"]:
         sev = f["severity"]
-        mark = {"high": Colors.wrap(Colors.BAD, "[HIGH]"),
+        mark = {"critical": Colors.wrap(Colors.BAD + Colors.BOLD, "[CRIT]"),
+                "high": Colors.wrap(Colors.BAD, "[HIGH]"),
                 "medium": Colors.wrap(Colors.WARN, "[MED ]"),
                 "low": Colors.wrap(Colors.OK, "[LOW ]"),
                 "info": Colors.wrap(Colors.DIM, "[info]")}[sev]
@@ -733,6 +1317,10 @@ def print_host_result(h):
         if f["banner"]:
             line += "  " + Colors.wrap(Colors.DIM, f["banner"])
         print(line)
+        if f.get("product"):
+            print(Colors.wrap(Colors.DIM, "         -> identified: " + f["product"]))
+        for c in f.get("cves", []):
+            print(Colors.wrap(Colors.BAD, "         -> " + c["id"] + ": ") + c["note"])
         if f["note"]:
             print(Colors.wrap(Colors.DIM, "         -> " + f["note"]))
 
@@ -794,9 +1382,17 @@ APP_PAGE = r"""<!DOCTYPE html>
   th { color:#5f6368; font-size:11px; }
   td { direction:ltr; text-align:start; }
   .sev { font-weight:700; font-size:11px; padding:2px 8px; border-radius:99px; }
+  .sev.critical { color:#fff; background:#7f1d1d; }
   .sev.high { color:#d93025; background:#fce8e6; }
   .sev.medium { color:#b06000; background:#fef7e0; }
   .sev.info { color:#5f6368; background:#f1f3f4; }
+  .cve { display:inline-block; background:#fce8e6; color:#a50e0e; font-size:11px; font-weight:700;
+         padding:1px 8px; border-radius:99px; margin-top:3px; }
+  .vrf { color:#137333; font-size:11px; font-weight:600; margin-inline-start:6px; }
+  .remcard { border:1px solid #f3c2c0 !important; }
+  .remcard h4 { margin:0 0 10px; color:#7f1d1d; font-size:15px; }
+  .remcard ol { margin:0; padding-inline-start:22px; font-size:13px; line-height:1.9; }
+  .remcard li { direction:ltr; text-align:start; }
   .chip { display:inline-block; font-size:11px; padding:2px 10px; border-radius:999px; margin-inline-start:8px; }
   .chip.os { background:#e8f0fe; color:#0b57d0; }
   .chip.dev { background:#e6f4ea; color:#137333; }
@@ -884,9 +1480,10 @@ const STR = {
     scanningHost: (i,t,ip) => `بيفحص الجهاز ${ip} (${i} / ${t})`,
     ports: (d,t,ip) => `بيفحص منافذ ${ip} ... ${d} / ${t}`,
     done: 'الفحص خلص',
-    hostsUp: 'أجهزة شغالة', openPorts: 'منافذ مفتوحة', high: 'خطورة عالية', medium: 'خطورة متوسطة',
-    port: 'المنفذ', service: 'الخدمة', details: 'التفاصيل', sev: 'الخطورة', note: 'ملاحظة أمنية',
+    hostsUp: 'أجهزة شغالة', openPorts: 'منافذ مفتوحة', critical: 'حرجة', high: 'خطورة عالية', medium: 'خطورة متوسطة',
+    port: 'المنفذ', service: 'الخدمة', product: 'المنتج', details: 'التفاصيل', sev: 'الخطورة', note: 'ملاحظة أمنية',
     noPorts: 'مفيش منافذ مفتوحة في النطاق المفحوص.',
+    actions: '⚠ أهم الإجراءات المطلوبة', verified: '✔ متأكدين منها',
     gw: 'راوتر/بوابة؟', wait: 'الفحص شغال، استنى لما يخلص...'
   },
   en: {
@@ -894,9 +1491,10 @@ const STR = {
     scanningHost: (i,t,ip) => `Scanning host ${ip} (${i} / ${t})`,
     ports: (d,t,ip) => `Scanning ports on ${ip} ... ${d} / ${t}`,
     done: 'Scan finished',
-    hostsUp: 'Hosts up', openPorts: 'Open ports', high: 'High', medium: 'Medium',
-    port: 'Port', service: 'Service', details: 'Details', sev: 'Severity', note: 'Security note',
+    hostsUp: 'Hosts up', openPorts: 'Open ports', critical: 'Critical', high: 'High', medium: 'Medium',
+    port: 'Port', service: 'Service', product: 'Product', details: 'Details', sev: 'Severity', note: 'Security note',
     noPorts: 'No open ports found in the scanned range.',
+    actions: '⚠ Top priority actions', verified: '✔ verified',
     gw: 'router/gateway?', wait: 'Scan in progress, please wait...'
   }
 };
@@ -984,15 +1582,20 @@ function buildHosts(hosts) {
   let out = '';
   hosts.forEach(h => {
     let chips = '';
+    if (h.risk_label && h.risk_label !== 'clean') chips += `<span class="chip" style="background:#fce8e6;color:#a50e0e">risk ${h.risk_score}/100 (${esc(h.risk_label)})</span>`;
     if (h.os_guess) chips += `<span class="chip os">${esc(h.os_guess)}</span>`;
     if (h.vendor || h.mac) chips += `<span class="chip dev">${esc((h.vendor || '') + (h.mac ? ' (' + h.mac + ')' : ''))}</span>`;
     if (h.is_gateway_guess) chips += `<span class="chip gw">${st.gw}</span>`;
     let body = '';
     if (h.open_ports.length) {
-      body = `<table><tr><th></th><th>${st.port}</th><th>${st.service}</th><th>${st.details}</th><th>${st.sev}</th><th>${st.note}</th></tr>`;
+      body = `<table><tr><th></th><th>${st.port}</th><th>${st.service}</th><th>${st.product}</th><th>${st.details}</th><th>${st.sev}</th><th>${st.note}</th></tr>`;
       h.open_ports.forEach(f => {
-        body += `<tr><td><span style="color:#9aa0a6;font-size:11px">${esc((f.proto||'tcp').toUpperCase())}</span></td><td><b>${f.port}</b></td><td>${esc(f.service)}</td><td>${esc(f.banner) || '<span style="color:#9aa0a6">-</span>'}</td>` +
-                `<td><span class="sev ${f.severity}">${f.severity.toUpperCase()}</span></td><td>${esc(f.note)}</td></tr>`;
+        let det = esc(f.banner) || '<span style="color:#9aa0a6">-</span>';
+        (f.cves || []).forEach(c => { det += `<br><span class="cve" title="${esc(c.note)}">⚠ ${esc(c.id)}</span>`; });
+        let sevCell = `<span class="sev ${f.severity}">${f.severity.toUpperCase()}</span>`;
+        if (f.verified) sevCell += `<span class="vrf">${st.verified}</span>`;
+        body += `<tr><td><span style="color:#9aa0a6;font-size:11px">${esc((f.proto||'tcp').toUpperCase())}</span></td><td><b>${f.port}</b></td><td>${esc(f.service)}</td><td>${esc(f.product) || '<span style="color:#9aa0a6">-</span>'}</td><td>${det}</td>` +
+                `<td>${sevCell}</td><td>${esc(f.note)}</td></tr>`;
       });
       body += '</table>';
     } else body = `<p style="color:#5f6368;font-size:13px">${st.noPorts}</p>`;
@@ -1003,14 +1606,21 @@ function buildHosts(hosts) {
 
 function renderResults(rep) {
   const st = STR[LANG];
-  let high = 0, med = 0, open = 0;
-  rep.hosts.forEach(h => h.open_ports.forEach(f => { open++; if (f.severity==='high') high++; if (f.severity==='medium') med++; }));
+  let crit = 0, high = 0, med = 0, open = 0;
+  rep.hosts.forEach(h => h.open_ports.forEach(f => { open++; if (f.severity==='critical') crit++; else if (f.severity==='high') high++; else if (f.severity==='medium') med++; }));
   $('statCards').innerHTML =
     `<div class="stat"><div class="num" style="color:#0b57d0">${rep.hosts.length}</div><div class="lbl">${st.hostsUp}</div></div>` +
     `<div class="stat"><div class="num">${open}</div><div class="lbl">${st.openPorts}</div></div>` +
+    `<div class="stat"><div class="num" style="color:#7f1d1d">${crit}</div><div class="lbl">${st.critical}</div></div>` +
     `<div class="stat"><div class="num" style="color:#d93025">${high}</div><div class="lbl">${st.high}</div></div>` +
     `<div class="stat"><div class="num" style="color:#e37400">${med}</div><div class="lbl">${st.medium}</div></div>`;
-  $('hostsList').innerHTML = buildHosts(rep.hosts);
+  let rem = '';
+  if (rep.remediation && rep.remediation.length) {
+    rem = '<div class="card remcard"><h4>' + st.actions + '</h4><ol>' +
+      rep.remediation.map(it => `<li><b>[${it.severity.toUpperCase()}]</b> ${esc(it.host)}:${it.port} - ${esc(it.action)}</li>`).join('') +
+      '</ol></div>';
+  }
+  $('hostsList').innerHTML = rem + buildHosts(rep.hosts);
 }
 </script>
 </body>
@@ -1192,8 +1802,12 @@ def main_cli(argv):
         print_host_result(h)
     counts = severity_counts(report["hosts"])
     total_open = sum(len(h["open_ports"]) for h in report["hosts"])
-    print(Colors.wrap(Colors.BOLD, "\nSummary: %d host(s) up, %d open port(s), %d high, %d medium"
-                      % (len(report["hosts"]), total_open, counts["high"], counts["medium"])))
+    print(Colors.wrap(Colors.BOLD, "\nSummary: %d host(s) up, %d open port(s), %d critical, %d high, %d medium"
+                      % (len(report["hosts"]), total_open, counts["critical"], counts["high"], counts["medium"])))
+    if report.get("remediation"):
+        print(Colors.wrap(Colors.BOLD + Colors.WARN, "\nTop priority actions:"))
+        for i, it in enumerate(report["remediation"], 1):
+            print(" %2d. [%s] %s:%s - %s" % (i, it["severity"].upper(), it["host"], it["port"], it["action"]))
 
     started_dt = datetime.datetime.strptime(report["started"], "%Y-%m-%d %H:%M:%S")
     stamp = started_dt.strftime("%Y%m%d-%H%M%S")
