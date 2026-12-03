@@ -1,12 +1,15 @@
 # NetScan - ماسح الشبكات (Network Scanner)
 
-A fast, zero-dependency network scanner for **authorized** security testing,
-with a clean Arabic/English web interface. Discovers live hosts, open ports,
-running services, TLS certificate problems and common security risks, with
-live progress and a downloadable HTML report.
+A complete network security scanner for **authorized** testing, with a clean
+Arabic/English web interface. Live host discovery, full TCP + UDP scanning,
+service and version detection, TLS certificate checks, device identification
+(MAC/vendor), risk-rated findings, and HTML / JSON / CSV reports.
+
+Zero dependencies: pure Python 3 standard library. Runs on Kali Linux, any
+Linux, macOS and Windows.
 
 > ⚠️ **قانوني فقط**: افحص فقط شبكة تملكها أو عندك إذن مكتوب باختبارها.
-> الفحص بدون إذن جريمة (في مصر: قانون 175 لسنة 2018).
+> الفحص بدون إذن جريمة (في مصر: قانون مكافحة جرائم تقنية المعلومات 175 لسنة 2018).
 > Only scan networks you own or have written permission to test.
 
 ---
@@ -15,48 +18,106 @@ live progress and a downloadable HTML report.
 
 1. نزّل النسخة المناسبة من صفحة
    [Releases](https://github.com/minasar326-rgb/netscan/releases):
-   - **كالي / لينكس**: الملف `netscan`
-   - **ويندوز**: الملف `netscan.exe`
+   - **كالي / لينكس**: الملف `netscan-linux`
+   - **ويندوز**: الملف `netscan-windows.exe`
 2. شغّله:
-   - ويندوز: دبل كليك على `netscan.exe`
-   - لينكس/كالي: `chmod +x netscan` مرة واحدة، وبعدين `./netscan`
+   - ويندوز: دبل كليك على `netscan-windows.exe`
+   - لينكس/كالي: `chmod +x netscan-linux` مرة واحدة، وبعدين `./netscan-linux`
 3. هيتفتحلك متصفح فيه صفحة الفحص:
-   - علّم على مربع التأكيد إنك صاحب الشبكة أو عندك إذن
+   - علّم على مربع التأكيد إنك صاحب الشبكة أو عندك إذن مكتوب
    - اختار "فحص شامل - كل المنافذ" (الافتراضي) أو فحص سريع
    - دوس **افحص الشبكة** وتابع التقدم والنتايج أول بأول
-4. بعد ما يخلص نزّل تقرير HTML كامل من زرار "تحميل التقرير".
+4. بعد ما يخلص نزّل التقرير: HTML للعرض، CSV لإكسل، JSON للبيانات الخام.
 
-## What it checks
+### اللي هتشوفه في النتايج
 
-- **Live host discovery** across the whole network (a refused connection
-  still proves the host is alive, so firewalled hosts are caught too).
-- **Port scan**: comprehensive mode covers all 65535 TCP ports per host;
-  fast mode covers the ~120 most security-relevant ones.
-- **Service/version detection**: port-to-service mapping plus banner
-  grabbing (HTTP status + server header, SSH/FTP/SMTP banners, ...).
-- **TLS certificate checks** on encrypted ports: expiry, self-signed or
-  untrusted certificates, weak ciphers.
-- **OS hint** from the TTL (Linux / Windows / network device).
-- **Risk notes**: every risky finding (exposed MySQL/PostgreSQL/MongoDB/
-  Redis, Telnet, SMB, RDP, Docker API, expired certs...) gets a severity
-  (HIGH/MEDIUM) and a one-line explanation of why it matters and what to do.
-- Results stream into the page as each host finishes, plus a final HTML
-  report and raw JSON.
+- كل الأجهزة الشغالة على الشبكة (حتى اللي عليها فايروول - الاتصال المرفوض
+  بيثبت إن الجهاز شغال)
+- نوع كل جهاز: الماك أدرس والشركة المصنّعة (Apple، Samsung، TP-Link...)
+- تخمين نظام التشغيل (Linux / Windows / راوتر) من الـ TTL
+- كل منفذ TCP مفتوح + الخدمة وإصدارها (banner grabbing)
+- خدمات UDP المهمة: DNS، NTP، SNMP، UPnP، NetBIOS، mDNS، SIP
+- شهادات TLS: منتهية أو غير موثوقة أو ضعيفة
+- كل خطورة بدرجتها (عالي/متوسط/منخفض) مع شرح سطر واحد: ليه مهمة وإزاي تصلحها
+
+---
+
+## What it checks (English)
+
+| Check | How |
+|---|---|
+| Live host discovery | TCP probes to 14 common ports; a refused connection still proves the host is alive, so firewalled hosts are caught |
+| TCP port scan | Comprehensive mode: all 65535 ports per host. Fast mode: the ~120 most security-relevant ports |
+| Service / version detection | Port-to-service mapping plus banner grabbing (HTTP status + Server header, SSH/FTP/SMTP banners, passive + active probing) |
+| UDP services | Protocol-correct probes for DNS, NTP, SNMP, NetBIOS-NS, SSDP/UPnP, mDNS, SIP - a protocol answer is the only reliable UDP "open" signal |
+| TLS certificates | Expiry, self-signed / untrusted, weak ciphers, on all encrypted ports |
+| Device identification | MAC address from the ARP cache + vendor lookup (OUI), OS hint from TTL |
+| Risk analysis | Every dangerous finding (exposed MySQL/PostgreSQL/MongoDB/Redis, Telnet, SMB, RDP, Docker API, expired certs, router default-password pages...) gets a severity and a one-line fix |
+| Reports | Live results in the page while scanning + downloadable HTML, JSON and CSV |
 
 ## Run from source (Python, no build)
 
-Needs only Python 3.8+ — no dependencies:
+Needs only Python 3.8+:
 
 ```bash
 python3 netscan.py            # opens the web app in your browser
 python3 netscan.py --app      # same
-
-# or as a command-line tool:
-python3 netscan.py auto                    # scan your local /24 network
-python3 netscan.py 192.168.1.0/24          # a specific subnet
-python3 netscan.py 192.168.1.1 --ports full
-python3 netscan.py 10.0.0.5 --ports 1-1024 --threads 300
 ```
+
+## Full CLI reference
+
+```
+python3 netscan.py TARGET [options]
+
+TARGET:
+  auto                  your local /24 network (auto-detected)
+  192.168.1.0/24        a CIDR subnet (max 4096 addresses)
+  192.168.1.1           a single IP
+  192.168.1.1-50        an IP range
+  example.com           a hostname (yours!)
+
+Options:
+  --ports SPEC          'top' (default ~120 ports), 'topN', 'full' (1-65535),
+                        a range '1-1024', or a list '22,80,443'
+  --timeout SECONDS     per-connection timeout (default 1.0; lower = faster
+                        but can miss slow hosts)
+  --threads N           worker threads (default 200; raise to 300-500 for
+                        full scans on fast machines)
+  --no-banner           skip banner grabbing (faster, less detail)
+  --no-udp              skip the UDP service probes
+  --out DIR             output directory for the report files (default: .)
+  --app                 force the web app mode
+  --yes                 skip the authorization confirmation prompt
+  -h, --help            show all options
+```
+
+Examples:
+
+```bash
+python3 netscan.py auto --ports full --threads 300     # full network audit
+python3 netscan.py 192.168.1.1 --ports 1-1024          # quick router check
+python3 netscan.py 10.0.0.5 --ports 22,80,443 --no-udp # surgical single host
+```
+
+Every CLI run writes three files: `netscan-<target>-<time>.html` (open in a
+browser), `.json` (raw data), `.csv` (Excel-ready).
+
+## Permissions and security notes
+
+- **No root/admin needed** for normal use. Everything uses standard TCP/UDP
+  sockets. Running with `sudo` is NOT required and not recommended.
+- **The web app binds to 127.0.0.1 only** - nothing on the network can reach
+  its interface. It picks a random free port on every launch.
+- **Authorization is enforced twice**: the UI checkbox, and the server
+  refuses any scan request that does not carry the confirmation.
+- The scanner makes connections only to the targets you entered; nothing is
+  sent anywhere else. Reports stay on your machine.
+- On Windows, SmartScreen may warn about an unsigned .exe (normal for
+  unsigned open-source binaries): "More info" → "Run anyway". The binaries
+  are built by GitHub Actions from this exact source - you can verify the
+  workflow in `.github/workflows/build.yml`.
+- Some firewalls/EDR flag any port scanner. That is expected behavior for
+  security tools; scan networks you are authorized to test.
 
 ## Build the binaries yourself
 
@@ -65,13 +126,16 @@ pip install pyinstaller
 pyinstaller --onefile --name netscan netscan.py   # output in dist/
 ```
 
-The binaries attached to Releases are built automatically by GitHub Actions
-(.github/workflows/build.yml) for ubuntu-latest and windows-latest.
+Release binaries are built automatically by GitHub Actions for ubuntu-latest
+and windows-latest on every push (see `.github/workflows/build.yml`).
 
-## Tips
+## FAQ
 
-- Combine with `nmap -sV -sC <host>` on Kali for deeper service detection
-  on interesting hosts. NetScan is for fast full-network discovery +
-  readable reports; nmap is for deep dives.
-- Run from inside the network you are testing; results reflect your
-  machine's firewall view.
+**الفحص الشامل بطيء؟** طبيعي: 65535 منفذ لكل جهاز. النتايج بتظهر أول بأول
+أثناء الفحص. لو مستعجل استخدم الفحص السريع (~120 منفذ).
+
+**مش شايف كل الأجهزة؟** شغّل الفحص من جهاز متصل بالشبكة نفسها، وتأكد إن مفيش
+VPN شغال (الـ VPN بيغيّر الشبكة المحلية الظاهرة).
+
+**عايز أعمق من كده؟** على كالي كمّل بـ `nmap -sV -sC <ip>` على الأجهزة
+المهمة. NetScan للاكتشاف الشامل والتقارير، وnmap للغوص العميق في جهاز معين.

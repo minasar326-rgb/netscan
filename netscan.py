@@ -20,12 +20,14 @@ Scan ONLY networks you own or have written permission to test.
 
 import argparse
 import concurrent.futures
+import csv
 import datetime
 import errno
 import html
 import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -33,7 +35,7 @@ import threading
 import time
 import webbrowser
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 LEGAL_BANNER = r"""
 ===============================================================
@@ -123,6 +125,115 @@ RISK_NOTES = {
 
 HTTP_PORTS = {80, 8080, 8081, 8082, 8083, 8000, 8008, 8888, 3000, 5000, 5001, 10000, 50070, 5601, 8161, 9090}
 TLS_PORTS = {443, 8443, 993, 995, 465, 636, 5986, 9443}
+
+# UDP services worth probing, with protocol-correct payloads. UDP gives no
+# handshake, so a protocol-correct answer is the only reliable "open" signal.
+_UDP_DNS_VERSION = (b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+                    b"\x07version\x04bind\x00\x00\x10\x00\x03")
+_UDP_SNMP_PUBLIC = bytes.fromhex(
+    "302602010104067075626c6963a0190204706f727473020100020100300b300906052b060102010500")
+UDP_PROBES = {
+    53: ("DNS", _UDP_DNS_VERSION),
+    123: ("NTP", b"\x1b" + 47 * b"\0"),
+    137: ("NetBIOS-NS", b"\x80\xf0\x00\x10\x00\x01\x00\x00\x00\x00\x00\x00"
+          b" CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\x00\x00\x21\x00\x01"),
+    161: ("SNMP", _UDP_SNMP_PUBLIC),
+    1900: ("SSDP/UPnP", b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+           b"MAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n"),
+    5353: ("mDNS", _UDP_DNS_VERSION),
+    5060: ("SIP", b"OPTIONS sip:nm SIP/2.0\r\nVia: SIP/2.0/UDP nm;branch=foo\r\n"
+           b"From: <sip:nm@nm>;tag=root\r\nTo: <sip:nm2@nm2>\r\n"
+           b"Call-ID: 50000\r\nCSeq: 42 OPTIONS\r\nContent-Length: 0\r\n\r\n"),
+}
+UDP_RISK_NOTES = {
+    161: ("medium", "SNMP responded: check it is v3 with strong auth, not the default 'public' community."),
+    1900: ("medium", "UPnP/SSDP answered: disable UPnP on routers unless you need it."),
+    53: ("low", "DNS server answered; fine on a router, unexpected elsewhere."),
+    137: ("low", "NetBIOS name service answered (normal on Windows machines)."),
+}
+
+# Common network-gear and device vendors by MAC (OUI) prefix. Not exhaustive;
+# enough to recognize what is on a typical home network.
+OUI_VENDORS = {
+    "00:0c:29": "VMware", "00:50:56": "VMware", "00:1c:42": "Parallels",
+    "08:00:27": "VirtualBox", "52:54:00": "QEMU/KVM",
+    "b8:27:eb": "Raspberry Pi", "dc:a6:32": "Raspberry Pi", "e4:5f:01": "Raspberry Pi",
+    "00:1e:c2": "Apple", "3c:22:fb": "Apple", "a4:83:e7": "Apple", "f0:18:98": "Apple",
+    "8c:85:90": "Apple", "a8:bb:cf": "Apple", "d4:90:9c": "Apple",
+    "00:1a:11": "Google", "f4:f5:d8": "Google", "94:eb:2c": "Google",
+    "ac:84:c6": "TP-Link", "50:c7:bf": "TP-Link", "14:cf:92": "TP-Link",
+    "1c:61:b4": "TP-Link", "60:32:b1": "TP-Link",
+    "00:17:88": "Philips", "84:38:35": "D-Link", "28:10:7b": "D-Link",
+    "c8:d3:ff": "Netgear", "a0:40:a0": "Netgear", "20:e5:2a": "Netgear",
+    "00:23:eb": "Cisco", "00:1b:0d": "Cisco", "58:ac:78": "Cisco",
+    "4c:5e:0c": "MikroTik", "d4:ca:6d": "MikroTik", "74:4d:28": "MikroTik",
+    "dc:9f:db": "Ubiquiti", "78:8a:20": "Ubiquiti", "f0:9f:c2": "Ubiquiti",
+    "00:1c:10": "Samsung", "8c:f5:a3": "Samsung", "ec:9b:f3": "Samsung",
+    "3c:5a:b4": "Huawei", "00:1e:10": "Huawei", "ac:e2:15": "Huawei",
+    "64:16:f0": "Xiaomi", "28:6c:07": "Xiaomi", "f8:a4:5f": "Xiaomi",
+    "8c:53:c3": "Oppo", "a4:22:49": "Oppo", "c8:3a:35": "Tenda",
+    "00:1e:42": "Dell", "00:21:70": "Dell", "d0:67:e5": "Dell",
+    "00:21:5a": "HP", "3c:d9:2b": "HP", "b4:b5:2f": "HP",
+    "00:15:5d": "Microsoft", "7c:1e:52": "Microsoft",
+    "28:18:78": "Intel", "00:13:e8": "Intel", "a4:c4:94": "Intel",
+    "00:26:c6": "Lenovo", "e8:2a:ea": "Lenovo",
+    "18:c0:86": "Sony", "00:1d:ba": "Sony", "fc:f1:52": "LG",
+    "00:12:fb": "Hikvision", "c0:56:e3": "Hikvision", "44:19:b6": "Dahua",
+    "24:5e:be": "QNAP", "00:11:32": "Synology",
+    "30:85:a9": "Espressif (IoT/ESP32)", "24:6f:28": "Espressif (IoT/ESP32)",
+    "48:3f:da": "Amazon", "74:75:48": "Amazon",
+    "c0:ee:fb": "OnePlus", "e0:1f:88": "ZTE",
+}
+
+
+def arp_table():
+    """IP -> MAC from the OS ARP cache (populated by our own probes)."""
+    entries = {}
+    if os.name == "nt":
+        try:
+            import subprocess
+            out = subprocess.check_output(["arp", "-a"], text=True, errors="replace",
+                                          timeout=15, creationflags=0x08000000)
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].count(".") == 3:
+                    mac = parts[1].replace("-", ":").lower()
+                    if re.match(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$", mac):
+                        if mac != "ff:ff:ff:ff:ff:ff":
+                            entries[parts[0]] = mac
+        except Exception:
+            pass
+    else:
+        try:
+            with open("/proc/net/arp", encoding="ascii", errors="replace") as f:
+                next(f, None)
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[3] != "00:00:00:00:00:00":
+                        entries[parts[0]] = parts[3].lower()
+        except OSError:
+            pass
+    return entries
+
+
+def mac_vendor(mac):
+    if not mac:
+        return ""
+    return OUI_VENDORS.get(mac[:8].lower(), "")
+
+
+def udp_probe(ip, port, payload, timeout):
+    """Send a protocol-correct UDP probe; a reply means the service is up."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(payload, (ip, port))
+        data, _ = s.recvfrom(512)
+        return bool(data)
+    except (socket.timeout, ConnectionResetError, OSError):
+        return False
+    finally:
+        s.close()
 
 
 class Colors:
@@ -335,7 +446,7 @@ def guess_os(ttl):
     return "Router/network device (TTL %d)" % ttl
 
 
-def analyze_host(ip, ports, timeout, threads, no_banner, progress_cb=None):
+def analyze_host(ip, ports, timeout, threads, no_banner, udp=True, progress_cb=None):
     """Full scan of one host. Returns a result dict."""
     open_ports = []
     done = 0
@@ -357,6 +468,7 @@ def analyze_host(ip, ports, timeout, threads, no_banner, progress_cb=None):
         if host_ttl is None and ttl:
             host_ttl = ttl
         entry = {
+            "proto": "tcp",
             "port": port,
             "service": service_name(port),
             "banner": "",
@@ -380,18 +492,43 @@ def analyze_host(ip, ports, timeout, threads, no_banner, progress_cb=None):
             entry["note"] = risk[1]
         findings.append(entry)
 
+    # UDP: probe the classic UDP services with protocol-correct payloads
+    if udp:
+        for port, (name, payload) in UDP_PROBES.items():
+            if udp_probe(ip, port, payload, timeout):
+                sev, note = UDP_RISK_NOTES.get(port, ("info", ""))
+                findings.append({
+                    "proto": "udp",
+                    "port": port,
+                    "service": name,
+                    "banner": "responded to " + name + " probe",
+                    "severity": sev,
+                    "note": note,
+                })
+
     last_octet = ip.rsplit(".", 1)[-1]
     is_loopback = ip.startswith("127.") or ip == "::1"
+    is_gateway = last_octet in ("1", "254") and not is_loopback
+    if is_gateway:
+        for f in findings:
+            if f["port"] in (80, 443, 8080) and not f["note"]:
+                f["severity"] = "low"
+                f["note"] = "Router admin page: make sure the default password was changed."
+    findings.sort(key=lambda f: (f["proto"], f["port"]))
+
     return {
         "ip": ip,
         "hostname": reverse_dns(ip),
         "os_guess": guess_os(host_ttl),
+        "mac": "",
+        "vendor": "",
         "open_ports": findings,
-        "is_gateway_guess": last_octet in ("1", "254") and not is_loopback,
+        "is_gateway_guess": is_gateway,
     }
 
 
-def run_scan(target, ports_spec, timeout=1.0, threads=200, no_banner=False, progress_cb=None):
+def run_scan(target, ports_spec, timeout=1.0, threads=200, no_banner=False,
+             udp=True, progress_cb=None):
     """Whole scan, engine for both CLI and app. Returns the report dict."""
     ports = parse_ports(ports_spec)
     hosts, target_label = resolve_targets(target)
@@ -425,9 +562,17 @@ def run_scan(target, ports_spec, timeout=1.0, threads=200, no_banner=False, prog
     host_results = []
     for i, ip in enumerate(alive, 1):
         cb("host", i, len(alive), ip)
-        res = analyze_host(ip, ports, timeout, threads, no_banner, progress_cb=cb)
+        res = analyze_host(ip, ports, timeout, threads, no_banner, udp=udp, progress_cb=cb)
         host_results.append(res)
         cb("host_done", i, len(alive), res)
+
+    # 3) attach MAC addresses + vendors from the ARP cache (local networks)
+    macs = arp_table()
+    for h in host_results:
+        mac = macs.get(h["ip"], "")
+        if mac:
+            h["mac"] = mac
+            h["vendor"] = mac_vendor(mac)
 
     return {
         "tool": "NetScan " + VERSION,
@@ -447,6 +592,23 @@ def severity_counts(hosts):
     return counts
 
 
+def render_csv(report):
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["ip", "hostname", "mac", "vendor", "proto", "port", "service",
+                "severity", "banner", "note"])
+    for h in report["hosts"]:
+        if not h["open_ports"]:
+            w.writerow([h["ip"], h["hostname"], h.get("mac", ""), h.get("vendor", ""),
+                        "", "", "", "", "", "no open ports in range"])
+        for f in h["open_ports"]:
+            w.writerow([h["ip"], h["hostname"], h.get("mac", ""), h.get("vendor", ""),
+                        f["proto"], f["port"], f["service"], f["severity"],
+                        f["banner"], f["note"]])
+    return buf.getvalue()
+
+
 def render_html_report(report):
     sev_colors = {"high": "#d93025", "medium": "#e37400", "low": "#1a73e8", "info": "#5f6368"}
     counts = severity_counts(report["hosts"])
@@ -458,17 +620,22 @@ def render_html_report(report):
         chips = ""
         if h["os_guess"]:
             chips += '<span class="chip os">%s</span>' % html.escape(h["os_guess"])
+        if h.get("vendor") or h.get("mac"):
+            dev = h.get("vendor") or ""
+            if h.get("mac"):
+                dev = (dev + " " if dev else "") + "(" + h["mac"] + ")"
+            chips += '<span class="chip os" style="background:#e6f4ea;color:#137333">%s</span>' % html.escape(dev)
         if h["is_gateway_guess"]:
             chips += '<span class="chip gw">router/gateway?</span>'
         body = ""
         if h["open_ports"]:
-            body = ('<table><tr><th>Port</th><th>Service</th><th>Details / banner</th>'
+            body = ('<table><tr><th>Proto</th><th>Port</th><th>Service</th><th>Details / banner</th>'
                     "<th>Severity</th><th>Security note</th></tr>")
             for f in h["open_ports"]:
                 color = sev_colors[f["severity"]]
-                body += ("<tr><td><b>%d</b></td><td>%s</td><td>%s</td>"
+                body += ("<tr><td>%s</td><td><b>%d</b></td><td>%s</td><td>%s</td>"
                          '<td><span style="color:%s;font-weight:600">%s</span></td><td>%s</td></tr>'
-                         % (f["port"], html.escape(f["service"]),
+                         % (f["proto"].upper(), f["port"], html.escape(f["service"]),
                             html.escape(f["banner"]) or '<span style="color:#9aa0a6">-</span>',
                             color, f["severity"].upper(), html.escape(f["note"])))
             body += "</table>"
@@ -544,6 +711,11 @@ def print_host_result(h):
     extras = []
     if h["os_guess"]:
         extras.append(h["os_guess"])
+    if h.get("vendor") or h.get("mac"):
+        dev = h.get("vendor") or "unknown vendor"
+        if h.get("mac"):
+            dev += " [" + h["mac"] + "]"
+        extras.append(dev)
     if h["is_gateway_guess"]:
         extras.append("looks like the router/gateway")
     if extras:
@@ -557,7 +729,7 @@ def print_host_result(h):
                 "medium": Colors.wrap(Colors.WARN, "[MED ]"),
                 "low": Colors.wrap(Colors.OK, "[LOW ]"),
                 "info": Colors.wrap(Colors.DIM, "[info]")}[sev]
-        line = "   %-6d %-22s %s" % (f["port"], f["service"], mark)
+        line = "   %-4s %-6d %-22s %s" % (f["proto"], f["port"], f["service"], mark)
         if f["banner"]:
             line += "  " + Colors.wrap(Colors.DIM, f["banner"])
         print(line)
@@ -627,6 +799,7 @@ APP_PAGE = r"""<!DOCTYPE html>
   .sev.info { color:#5f6368; background:#f1f3f4; }
   .chip { display:inline-block; font-size:11px; padding:2px 10px; border-radius:999px; margin-inline-start:8px; }
   .chip.os { background:#e8f0fe; color:#0b57d0; }
+  .chip.dev { background:#e6f4ea; color:#137333; }
   .chip.gw { background:#fef7e0; color:#b06000; }
   .dl { display:flex; gap:10px; flex-wrap:wrap; margin-top:4px; }
   .dl a, .dl button { flex:1; text-align:center; text-decoration:none; border:1px solid #0b57d0; color:#0b57d0;
@@ -694,6 +867,7 @@ APP_PAGE = r"""<!DOCTYPE html>
     <div class="dl">
       <a class="primary" id="dlHtml" href="/report.html" download data-ar="تحميل التقرير (HTML)" data-en="Download report (HTML)">تحميل التقرير (HTML)</a>
       <a id="dlJson" href="/report.json" download data-ar="البيانات (JSON)" data-en="Raw data (JSON)">البيانات (JSON)</a>
+      <a id="dlCsv" href="/report.csv" download data-ar="إكسل (CSV)" data-en="Spreadsheet (CSV)">إكسل (CSV)</a>
       <button id="againBtn" data-ar="فحص جديد" data-en="New scan">فحص جديد</button>
     </div>
     <div id="hostsList" style="margin-top:16px"></div>
@@ -811,12 +985,13 @@ function buildHosts(hosts) {
   hosts.forEach(h => {
     let chips = '';
     if (h.os_guess) chips += `<span class="chip os">${esc(h.os_guess)}</span>`;
+    if (h.vendor || h.mac) chips += `<span class="chip dev">${esc((h.vendor || '') + (h.mac ? ' (' + h.mac + ')' : ''))}</span>`;
     if (h.is_gateway_guess) chips += `<span class="chip gw">${st.gw}</span>`;
     let body = '';
     if (h.open_ports.length) {
-      body = `<table><tr><th>${st.port}</th><th>${st.service}</th><th>${st.details}</th><th>${st.sev}</th><th>${st.note}</th></tr>`;
+      body = `<table><tr><th></th><th>${st.port}</th><th>${st.service}</th><th>${st.details}</th><th>${st.sev}</th><th>${st.note}</th></tr>`;
       h.open_ports.forEach(f => {
-        body += `<tr><td><b>${f.port}</b></td><td>${esc(f.service)}</td><td>${esc(f.banner) || '<span style="color:#9aa0a6">-</span>'}</td>` +
+        body += `<tr><td><span style="color:#9aa0a6;font-size:11px">${esc((f.proto||'tcp').toUpperCase())}</span></td><td><b>${f.port}</b></td><td>${esc(f.service)}</td><td>${esc(f.banner) || '<span style="color:#9aa0a6">-</span>'}</td>` +
                 `<td><span class="sev ${f.severity}">${f.severity.toUpperCase()}</span></td><td>${esc(f.note)}</td></tr>`;
       });
       body += '</table>';
@@ -899,7 +1074,14 @@ def run_app():
                     self._send(404, "no report yet", "text/plain")
                 else:
                     self._send(200, render_html_report(rep))
-            elif self.path.startswith("/report.json"):
+            elif path.startswith("/report.csv"):
+                with lock:
+                    rep = job["report"]
+                if not rep:
+                    self._send(404, "no report yet", "text/plain")
+                else:
+                    self._send(200, render_csv(rep), "text/csv; charset=utf-8")
+            elif path.startswith("/report.json"):
                 with lock:
                     rep = job["report"]
                 if not rep:
@@ -970,6 +1152,7 @@ def main_cli(argv):
     parser.add_argument("--timeout", type=float, default=1.0, help="per-connection timeout seconds (default 1.0)")
     parser.add_argument("--threads", type=int, default=200, help="worker threads (default 200)")
     parser.add_argument("--no-banner", action="store_true", help="skip banner grabbing (faster, less detail)")
+    parser.add_argument("--no-udp", action="store_true", help="skip the UDP service probes (DNS/NTP/SNMP/UPnP...)")
     parser.add_argument("--out", default=".", help="output directory for the report files")
     parser.add_argument("--app", action="store_true", help="open the web app in your browser")
     parser.add_argument("--yes", action="store_true", help="skip the authorization confirmation prompt")
@@ -1000,7 +1183,7 @@ def main_cli(argv):
     try:
         report = run_scan(args.target, args.ports, timeout=args.timeout,
                           threads=args.threads, no_banner=args.no_banner,
-                          progress_cb=cli_progress)
+                          udp=not args.no_udp, progress_cb=cli_progress)
     except ValueError as e:
         raise SystemExit(str(e))
 
@@ -1018,12 +1201,16 @@ def main_cli(argv):
     os.makedirs(args.out, exist_ok=True)
     json_path = os.path.join(args.out, "netscan-%s-%s.json" % (safe_target, stamp))
     html_path = os.path.join(args.out, "netscan-%s-%s.html" % (safe_target, stamp))
+    csv_path = os.path.join(args.out, "netscan-%s-%s.csv" % (safe_target, stamp))
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(render_html_report(report))
+    with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+        f.write(render_csv(report))
     print(Colors.wrap(Colors.OK, "Report saved: " + html_path))
     print(Colors.wrap(Colors.DIM, "Raw data:    " + json_path))
+    print(Colors.wrap(Colors.DIM, "Spreadsheet: " + csv_path))
 
 
 if __name__ == "__main__":
